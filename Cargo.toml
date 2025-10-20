@@ -1,0 +1,19 @@
+[package]
+name = "games20"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rand = "0.9.2"
+raylib = { version = "5.5.1", features = [
+  "serde",
+  "wayland",
+  "imgui",
+  "with_serde",
+  "sdl",
+] }
+
+
+[[bin]]
+name = "flappy-bird"
+path = "./src/flappy_bird/main.rs"
