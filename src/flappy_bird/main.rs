@@ -1,384 +1,315 @@
 #![allow(dead_code)]
 #![allow(unused)]
 
-use raylib::{ffi::Texture, prelude::*};
+use games20::multi_assets::{self, AssetBarrier, AsyncLoadingState};
 
-const ASPECT_RATIO: f32 = 16.0 / 9.0;
-const WINDOW_WIDTH: i32 = 800;
-const WINDOW_HEIGHT: i32 = (WINDOW_WIDTH as f32 / ASPECT_RATIO) as i32;
-const FRAME_SPEED: f32 = 0.2;
-const GRAVITY: f32 = 100.0;
-const MAX_PIPES_PER_SCENE: i32 = 8;
-const DEBUG: bool = true;
-const BG_POS_VELOCITY: f32 = 20.0;
-const PLAYER_ERR_OFFSET: f32 = 14.0;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
-#[derive(Debug)]
-struct GameState {
-    bird_sequence_len: usize,
-    current_frame_timer: f32,
-    current_frame_index: usize,
-    bird_angle: f32,
-    bird_pos_rect: Rectangle,
-    pipes_pos_bottom: Vec<(i32, Vector2)>,
-    pipes_pos_top: Vec<(i32, Vector2)>,
-    initial_velocity: f32,
-    final_velocity: f32,
-    bg_pos: Vector2,
-    paused: bool,
-    game_over: bool,
-    score: u32,
+use bevy::{
+    image::{ImageAddressMode, ImageFormatSetting, ImageLoaderSettings, ImageSamplerDescriptor},
+    math::Affine2,
+    prelude::*,
+    tasks::AsyncComputeTaskPool,
+    window::CursorOptions,
+};
+
+const WINDOW_WIDTH: f32 = 400.0;
+const ASPECT_RATIO: f32 = 9.0 / 16.0;
+const WINDOW_HEIGHT: f32 = WINDOW_WIDTH * (1.0 / ASPECT_RATIO);
+const FRAME_SPEED: f32 = 0.15;
+const GRAVITY: f32 = -90.8;
+
+#[derive(Debug, Component)]
+struct Position {
+    x: f32,
+    y: f32,
 }
 
-impl GameState {
-    fn new(
-        initial_velocity: f32,
-        bird_sequence_len: usize,
-        green_pipe_texture: &Texture2D,
-        red_bird_texture: &Texture2D,
-    ) -> Self {
-        Self {
-            bird_sequence_len,
-            current_frame_timer: 0.0,
-            current_frame_index: 0,
-            bird_angle: 0.0,
-            bird_pos_rect: Rectangle::new(
-                (WINDOW_WIDTH as f32 / 3.0) - red_bird_texture.width as f32,
-                WINDOW_HEIGHT as f32 / 2.0,
-                red_bird_texture.width as f32,
-                red_bird_texture.height as f32,
-            ),
-            pipes_pos_bottom: (0..MAX_PIPES_PER_SCENE)
-                .map(|i| -> (i32, Vector2) {
-                    (
-                        i,
-                        Vector2::new(
-                            ((WINDOW_WIDTH / 2) + (i * green_pipe_texture.width * 3)) as f32,
-                            (rand::random_range(((WINDOW_HEIGHT / 2) + 20)..=(WINDOW_HEIGHT - 80)))
-                                as f32,
-                        ),
-                    )
-                })
-                .collect(),
-            pipes_pos_top: (0..MAX_PIPES_PER_SCENE)
-                .map(|i| -> (i32, Vector2) {
-                    (
-                        i,
-                        Vector2::new(
-                            (((WINDOW_WIDTH / 2) + (i * green_pipe_texture.width * 3))
-                                + green_pipe_texture.width) as f32,
-                            (rand::random_range(20..=(WINDOW_HEIGHT / 2) - 20)) as f32,
-                        ),
-                    )
-                })
-                .collect(),
-            initial_velocity,
-            final_velocity: initial_velocity,
-            bg_pos: Vector2::zero(),
-            paused: false,
-            game_over: false,
-            score: 0,
-        }
+impl Position {
+    fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
     }
 }
 
+#[derive(Component)]
+struct BackgroundBuildings;
+
+#[derive(Resource)]
+struct AssetHandles {
+    background: Handle<Image>,
+    pipe: Handle<Image>,
+}
+
+#[derive(Resource)]
+struct BackgroundTextureLoaded(bool);
+
+#[derive(Component)]
+struct Bird;
+
+#[derive(Component, Debug)]
+struct BirdIndex(u8);
+
+#[derive(Component)]
+struct Pipe(u8, bool);
+
+#[derive(Resource)]
+struct CurrentBirdSequence(u8);
+
+#[derive(Resource)]
+struct CurrentFrameTimer(Duration);
 fn main() {
-    let (mut rl, thread) = raylib::init()
-        .imgui_theme(ImGuiTheme::Dark)
-        .title("Flappy Bird")
-        .size(800, 400)
-        .build();
+    App::new().add_plugins(FlappyBirdPlugin).run();
+}
+fn load_assets(asset_server: Res<AssetServer>, mut commands: Commands) {
+    let (barrier, guard) = multi_assets::AssetBarrier::new();
 
-    let red_bird_image_sequence = [
-        Image::load_image("assets/flappy-bird-assets/sprites/redbird-upflap.png"),
-        Image::load_image("assets/flappy-bird-assets/sprites/redbird-midflap.png"),
-        Image::load_image("assets/flappy-bird-assets/sprites/redbird-downflap.png"),
-    ]
-    .map(|image| {
-        image
-            .map_err(|err| panic!("ERROR: loading image: {err}"))
-            .unwrap()
-    });
-
-    let red_bird_texture_sequence = red_bird_image_sequence.map(|image| {
-        rl.load_texture_from_image(&thread, &image)
-            .map_err(|err| panic!("ERROR: loading texture from image: {err}"))
-            .unwrap()
-    });
-
-    let green_pipe_image = Image::load_image("assets/flappy-bird-assets/sprites/pipe-green.png")
-        .map_err(|err| panic!("ERROR: loading image from assets: {err}"))
-        .unwrap();
-
-    let green_pipe_texture = rl
-        .load_texture_from_image(&thread, &green_pipe_image)
-        .map_err(|err| panic!("ERROR: loading pipe texture: {err}"))
-        .unwrap();
-
-    let night_bg_image =
-        Image::load_image("assets/flappy-bird-assets/sprites/background-night.png")
-            .map_err(|err| panic!("ERROR: loading image: {err}"))
-            .unwrap();
-
-    let night_bg_texture = rl
-        .load_texture_from_image(&thread, &night_bg_image)
-        .map_err(|err| panic!("ERROR: loading texture: {err}"))
-        .unwrap();
-
-    let mut state = GameState::new(
-        0.0,
-        red_bird_texture_sequence.len(),
-        &green_pipe_texture,
-        &red_bird_texture_sequence[0],
+    let background_texture: Handle<Image> = asset_server.load_acquire(
+        "flappy-bird-assets/sprites/background-night.png",
+        guard.clone(),
     );
 
-    struct ScoredAtPipe {
-        pipe_id: i32,
-        scored: bool,
+    let pipe_texture: Handle<Image> =
+        asset_server.load_acquire("flappy-bird-assets/sprites/pipe-red.png", guard.clone());
+
+    commands.insert_resource(AssetHandles {
+        background: background_texture,
+        pipe: pipe_texture,
+    });
+
+    let future = barrier.wait_async();
+
+    commands.insert_resource(barrier);
+
+    let loading_state = Arc::new(AtomicBool::new(false));
+
+    commands.insert_resource(AsyncLoadingState(loading_state.clone()));
+
+    AsyncComputeTaskPool::get()
+        .spawn(async move {
+            future.await;
+
+            loading_state.store(true, Ordering::Release);
+        })
+        .detach();
+}
+
+fn setup_game(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    images: Res<Assets<Image>>,
+    assets: Res<AssetHandles>,
+) {
+    let bird_texture_sequence: [Handle<Image>; 3] = [
+        asset_server.load("flappy-bird-assets/sprites/redbird-upflap.png"),
+        asset_server.load("flappy-bird-assets/sprites/redbird-midflap.png"),
+        asset_server.load("flappy-bird-assets/sprites/redbird-downflap.png"),
+    ];
+
+    let bird_sprite_sequence: [Sprite; 3] = bird_texture_sequence.map(Sprite::from_image);
+
+    commands.spawn((
+        Camera2d,
+        Transform::default().looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+
+    let mut idx = 0;
+    bird_sprite_sequence.map(|sprite| {
+        let mut visible = if idx == 0 {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+
+        commands.spawn((
+            Bird,
+            sprite.clone(),
+            BirdIndex(idx as u8),
+            Visibility::Visible,
+            Transform::from_xyz(-WINDOW_WIDTH / 4.0, 0.0, 0.0),
+        ));
+
+        idx += 1;
+    });
+
+    let bg_sprite = Sprite::from(assets.background.clone());
+
+    commands.spawn((
+        BackgroundBuildings,
+        bg_sprite.clone(),
+        Transform {
+            translation: vec3(0.0, 0.0, -10.0),
+            scale: vec3(0.0, 2.0, 0.0),
+            ..Default::default()
+        },
+    ));
+
+    let pipe_sprite =
+        Sprite::from_image(asset_server.load("flappy-bird-assets/sprites/pipe-green.png"));
+
+    let pipe_width = 10;
+
+    for idx in (0..3) {
+        commands.spawn((
+            Pipe(idx, false),
+            pipe_sprite.clone(),
+            Transform::from_xyz(0.0, -WINDOW_HEIGHT / 2.0, 5.0),
+        ));
+    }
+}
+
+fn handle_input(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut exit: MessageWriter<AppExit>,
+    query: Query<&mut Transform, With<Bird>>,
+) {
+    if keys.pressed(KeyCode::Escape) {
+        exit.write(AppExit::Success);
+        return;
     }
 
-    let mut scored_at_pipe = ScoredAtPipe {
-        pipe_id: 0,
-        scored: false,
-    };
-
-    while !rl.window_should_close() {
-        let mut d = rl.begin_drawing(&thread);
-        d.clear_background(Color::RAYWHITE);
-
-        if d.is_key_pressed(KeyboardKey::KEY_TAB) {
-            state.paused = !state.paused;
+    if keys.just_pressed(KeyCode::Space) {
+        for mut transform in query {
+            *transform = Transform::from_translation(transform.translation + vec3(0.0, 20.0, 0.0));
         }
-        // reset game
-        if state.game_over
-            && (d.is_key_pressed(KeyboardKey::KEY_P) || d.is_key_pressed(KeyboardKey::KEY_R))
-        {
-            state = GameState::new(
-                0.0,
-                red_bird_texture_sequence.len(),
-                &green_pipe_texture,
-                &red_bird_texture_sequence[0],
-            );
+    }
+}
+
+fn animate_bird(
+    time: Res<Time>,
+    mut current_bird_sequence: ResMut<CurrentBirdSequence>,
+    mut current_frame_timer: ResMut<CurrentFrameTimer>,
+    query: Query<(&BirdIndex, &mut Visibility, &mut Transform), With<Bird>>,
+) {
+    let dt = time.delta();
+    current_frame_timer.0 += dt;
+
+    if current_frame_timer.0.as_secs_f32() > FRAME_SPEED {
+        current_bird_sequence.0 = (current_bird_sequence.0 + 1) % 3;
+        current_frame_timer.0 = Duration::ZERO;
+    }
+
+    for (bird_idx, mut visible, mut transform) in query {
+        if current_bird_sequence.0 == bird_idx.0 {
+            *visible = Visibility::Visible;
+        } else {
+            *visible = Visibility::Hidden;
         }
 
-        if state.game_over && d.is_key_pressed(KeyboardKey::KEY_NULL) {
-            state.paused = false;
+        transform.translation += vec3(0.0, dt.as_secs_f32() * GRAVITY, 0.0);
+    }
+}
+
+fn check_and_load_second_background(
+    time: Res<Time>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    images: Res<Assets<Image>>,
+
+    asset_handles: Res<AssetHandles>,
+    mut background_texture_loaded: ResMut<BackgroundTextureLoaded>,
+
+    query: Query<&mut Transform, With<BackgroundBuildings>>,
+    mut commands: Commands,
+) {
+    let bg_width = get_image_width(&images, &asset_handles.background);
+    let bg_height = get_image_height(&images, &asset_handles.background);
+
+    let bg_sprite = Sprite::from(asset_handles.background.clone());
+
+    if !background_texture_loaded.0 {
+        commands.spawn((
+            BackgroundBuildings,
+            bg_sprite,
+            Transform {
+                translation: vec3(WINDOW_WIDTH, 0.0, -10.0),
+                scale: vec3(
+                    WINDOW_WIDTH / bg_width.unwrap() as f32,
+                    WINDOW_HEIGHT / bg_height.unwrap() as f32,
+                    1.0,
+                ),
+                ..Default::default()
+            },
+        ));
+        background_texture_loaded.0 = true;
+    }
+}
+
+fn animate_bg(
+    time: Res<Time>,
+    images: Res<Assets<Image>>,
+    asset_handles: Res<AssetHandles>,
+    query: Query<&mut Transform, With<BackgroundBuildings>>,
+) {
+    let bg_width = get_image_width(&images, &asset_handles.background);
+    let bg_height = get_image_height(&images, &asset_handles.background);
+    for mut transform in query {
+        if transform.translation.x <= -WINDOW_WIDTH {
+            *transform = Transform {
+                translation: vec3(WINDOW_WIDTH - 1.0, 0.0, -10.0),
+                scale: vec3(
+                    WINDOW_WIDTH / bg_width.unwrap() as f32,
+                    WINDOW_HEIGHT / bg_height.unwrap() as f32,
+                    1.0,
+                ),
+                ..Default::default()
+            };
         }
-
-        let fps = d.get_fps();
-
-        let dt = d.get_frame_time();
-
-        state.paused = state.game_over;
-
-        // Data update Part of the game
-        if !state.paused {
-            state.current_frame_timer += dt;
-
-            state.final_velocity = state.initial_velocity.powi(2) + 2.0 * GRAVITY;
-
-            // updating bird's position and it's rect for collision detection
-            state.bird_pos_rect.y += (dt * GRAVITY);
-
-            state.bg_pos.x += (dt * BG_POS_VELOCITY);
-
-            // INFO:
-            // here we are wrapping the rendering of our 8 pipes of texture by rendering pipes removed
-            // from left and sending it back to right side of the screen
-            // We kinda accomplish that by getting the last pipe in the screen and offsetting the
-            // current pipe position to behind that by the given gap
-            for idx in (0..MAX_PIPES_PER_SCENE as usize) {
-                let last_pipe_idx = if idx == 0 { 7 } else { idx - 1 };
-
-                let (last_top_pipe_id, last_top_pipe_pos) = state.pipes_pos_top[last_pipe_idx];
-                let (top_pipe_id, top_pipe_pos) = &mut state.pipes_pos_top[idx];
-                if (top_pipe_pos.x <= 0.0) {
-                    top_pipe_pos.x = last_top_pipe_pos.x + (green_pipe_texture.width * 3) as f32;
-                    top_pipe_pos.y = (rand::random_range(20..=(WINDOW_HEIGHT / 2) - 20)) as f32;
-                } else {
-                    top_pipe_pos.x -= 100.0 * dt;
-                }
-
-                let (last_bottom_pipe_id, last_bottom_pipe_pos) =
-                    state.pipes_pos_bottom[last_pipe_idx];
-                let (bottom_pipe_id, bottom_pipe_pos) = &mut state.pipes_pos_bottom[idx];
-                if (bottom_pipe_pos.x <= -green_pipe_texture.width as f32) {
-                    bottom_pipe_pos.x =
-                        last_bottom_pipe_pos.x + (green_pipe_texture.width * 3) as f32;
-                    bottom_pipe_pos.y =
-                        (rand::random_range(((WINDOW_HEIGHT / 2) + 20)..=(WINDOW_HEIGHT - 80)))
-                            as f32;
-                } else {
-                    bottom_pipe_pos.x -= 100.0 * dt;
-                }
-            }
-
-            // detect collision
-
-            // handle input events
-            if d.is_key_down(KeyboardKey::KEY_SPACE) {
-                state.bird_pos_rect.y -= (dt * 250.0);
-                state.bird_angle = -25.0;
-            } else {
-                state.bird_angle = 10.0;
-            }
-
-            if state.current_frame_timer >= FRAME_SPEED {
-                state.current_frame_index =
-                    (state.current_frame_index + 1) % state.bird_sequence_len;
-                state.current_frame_timer = 0.0;
-            }
-        }
-        // rendering part of the game
-        night_bg_texture.set_texture_wrap(&thread, TextureWrap::TEXTURE_WRAP_REPEAT);
-
-        d.draw_texture_rec(
-            &night_bg_texture,
-            Rectangle::new(
-                state.bg_pos.x,
-                state.bg_pos.y,
-                WINDOW_WIDTH as f32,
-                WINDOW_HEIGHT as f32,
+        *transform = Transform {
+            translation: transform.translation - vec3(time.delta_secs() + 1.0, 0.0, 0.0),
+            scale: vec3(
+                WINDOW_WIDTH / bg_width.unwrap() as f32,
+                WINDOW_HEIGHT / bg_height.unwrap() as f32,
+                1.0,
             ),
-            Vector2::zero(),
-            Color::WHITE,
-        );
-
-        d.draw_texture_ex(
-            &red_bird_texture_sequence[state.current_frame_index],
-            Vector2::new(state.bird_pos_rect.x, state.bird_pos_rect.y),
-            state.bird_angle,
-            1.0,
-            Color::WHITE,
-        );
-
-        for idx in (0..MAX_PIPES_PER_SCENE as usize) {
-            let (top_pipe_id, top_pipe_pos) = state.pipes_pos_top[idx];
-            let (bottom_pipe_id, bottom_pipe_pos) = state.pipes_pos_bottom[idx];
-
-            d.draw_texture_ex(&green_pipe_texture, bottom_pipe_pos, 0.0, 1.0, Color::WHITE);
-            d.draw_texture_ex(&green_pipe_texture, top_pipe_pos, 180.0, 1.0, Color::WHITE);
-
-            let top_pipe_pos_rect = Rectangle::new(
-                top_pipe_pos.x - (green_pipe_texture.width - PLAYER_ERR_OFFSET as i32 / 2) as f32,
-                0.0,
-                green_pipe_texture.width as f32 - PLAYER_ERR_OFFSET,
-                top_pipe_pos.y,
-            );
-
-            let bottom_pipe_pos_rect = Rectangle::new(
-                bottom_pipe_pos.x + PLAYER_ERR_OFFSET / 2.0,
-                bottom_pipe_pos.y,
-                green_pipe_texture.width as f32 - PLAYER_ERR_OFFSET,
-                WINDOW_HEIGHT as f32 - bottom_pipe_pos.y,
-            );
-
-            let crossing_pipe_collision_rect = Rectangle::new(
-                top_pipe_pos_rect.x,
-                top_pipe_pos_rect.y + top_pipe_pos_rect.height,
-                green_pipe_texture.width as f32,
-                WINDOW_HEIGHT as f32 - (bottom_pipe_pos_rect.height + top_pipe_pos_rect.height),
-            );
-
-            let (crossing_pipe_line_start, crossing_pipe_line_end) = (
-                Vector2::new(
-                    crossing_pipe_collision_rect.x + crossing_pipe_collision_rect.width - 10.0,
-                    crossing_pipe_collision_rect.y,
-                ),
-                Vector2::new(
-                    crossing_pipe_collision_rect.x + crossing_pipe_collision_rect.width - 10.0,
-                    crossing_pipe_collision_rect.y + crossing_pipe_collision_rect.height,
-                ),
-            );
-
-            let (bird_line_start, bird_line_end) = (
-                Vector2::new(
-                    state.bird_pos_rect.x + state.bird_pos_rect.width,
-                    state.bird_pos_rect.y,
-                ),
-                Vector2::new(
-                    state.bird_pos_rect.x + state.bird_pos_rect.width,
-                    state.bird_pos_rect.y + state.bird_pos_rect.height,
-                ),
-            );
-
-            if (DEBUG) {
-                // Top pipe collision rect
-                d.draw_rectangle_lines(
-                    top_pipe_pos_rect.x as i32,
-                    top_pipe_pos_rect.y as i32,
-                    top_pipe_pos_rect.width as i32,
-                    top_pipe_pos_rect.height as i32,
-                    Color::RED,
-                );
-
-                // bottom pipe collision rect
-                d.draw_rectangle_lines(
-                    bottom_pipe_pos_rect.x as i32,
-                    bottom_pipe_pos_rect.y as i32,
-                    bottom_pipe_pos_rect.width as i32,
-                    bottom_pipe_pos_rect.height as i32,
-                    Color::BLUE,
-                );
-
-                d.draw_line_v(crossing_pipe_line_start, crossing_pipe_line_end, Color::RED);
-                d.draw_line_v(bird_line_start, bird_line_end, Color::HOTPINK);
-            }
-
-            if state.bird_pos_rect.check_collision_recs(&top_pipe_pos_rect)
-                || state
-                    .bird_pos_rect
-                    .check_collision_recs(&bottom_pipe_pos_rect)
-            {
-                state.game_over = true;
-                let game_over_text = "GAME OVER";
-                let game_over_font_size = 40;
-
-                let game_over_text_size = d.measure_text(game_over_text, game_over_font_size);
-                d.draw_text(
-                    game_over_text,
-                    (WINDOW_WIDTH / 2) - (game_over_text_size / 2),
-                    (WINDOW_HEIGHT / 2) - game_over_font_size,
-                    game_over_font_size,
-                    Color::BLACK,
-                );
-
-                let restart_text = "Press P or R to restart Game";
-                let restart_text_font_size = 20;
-                let restart_text_size = d.measure_text(restart_text, restart_text_font_size);
-
-                d.draw_text(
-                    restart_text,
-                    (WINDOW_WIDTH / 2) - (restart_text_font_size / 2),
-                    (WINDOW_HEIGHT / 2) + restart_text_font_size,
-                    restart_text_font_size,
-                    Color::BLACK,
-                );
-            }
-        }
-
-        let fps_text = &format!("FPS: {fps}");
-        let text_width = d.measure_text(fps_text, 15);
-        d.draw_rectangle(8, 8, text_width + 5, 18, Color::BLACK);
-        d.draw_text(fps_text, 10, 10, 15, Color::WHITE);
-        // draw moving pipes
+            ..Default::default()
+        };
     }
 }
 
-fn check_vertical_line_to_line_collision(
-    line1_start: Vector2,
-    line1_end: Vector2,
-    line2_start: Vector2,
-    line2_end: Vector2,
-) -> bool {
-    line1_start.x == line2_start.x && line1_end.x == line2_end.x
+pub struct FlappyBirdPlugin;
+
+impl Plugin for FlappyBirdPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins(DefaultPlugins.set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "flappy_bird".to_string(),
+                resolution: (WINDOW_WIDTH as u32, WINDOW_HEIGHT as u32).into(),
+                ..Default::default()
+            }),
+            primary_cursor_options: Some(CursorOptions::default()),
+            exit_condition: bevy::window::ExitCondition::OnPrimaryClosed,
+            close_when_requested: true,
+        }))
+        .insert_resource(CurrentBirdSequence(0))
+        .insert_resource(CurrentFrameTimer(Duration::ZERO))
+        .insert_resource(BackgroundTextureLoaded(false))
+        .add_systems(PreStartup, load_assets)
+        .add_systems(Startup, setup_game)
+        .add_systems(
+            Update,
+            (
+                handle_input,
+                check_and_load_second_background,
+                animate_bg,
+                animate_bird,
+            )
+                .chain(),
+        );
+    }
 }
 
-fn check_point_vertical_line_collision(
-    point: Vector2,
-    line_start: Vector2,
-    line_end: Vector2,
-) -> bool {
-    (point.x == line_start.x && point.x == line_end.x)
-        && (point.y <= line_end.y && point.y >= line_start.y)
+fn get_image_width(images: &Res<Assets<Image>>, image_handle: &Handle<Image>) -> Option<u32> {
+    let img_handle = images.get(image_handle);
+    img_handle.map(|img_handle1| img_handle.unwrap().width())
+}
+
+fn get_image_height(images: &Res<Assets<Image>>, image_handle: &Handle<Image>) -> Option<u32> {
+    let img_handle = images.get(image_handle);
+    img_handle.map(|img_handle1| img_handle.unwrap().height())
 }
